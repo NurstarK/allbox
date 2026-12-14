@@ -463,3 +463,31 @@ def test_stream_end_error_and_size_kind(fake):
 def test_caps_are_honest():
     c = mod.DepotProvider.CAPS
     assert c.network == ["open"] and "drop_snapshot" not in c.ops and c.native_ttl
+
+
+def test_big_upload_goes_in_parts_and_is_joined(fake):
+    sid = fake.add(ours())
+    joined = []
+
+    def ans(cmd):
+        if cmd.startswith("cat -- "):
+            joined.append(cmd)
+            return 0, str(len(data)), ""
+        return 0, "", ""
+
+    fake.run_answer = ans
+    data = bytes(range(256)) * (5 * 4096)  # 5 MiB
+    prov(upload_part_mib=2).write_file(sid, "/tmp/x.tgz", data)
+    parts = sorted(p for p in fake.files if p.startswith("/tmp/x.tgz.allbox-part"))
+    assert len(parts) == 3 and b"".join(fake.files[p] for p in parts) == data
+    assert joined and "/tmp/x.tgz.allbox-part*" in joined[0]
+
+
+def test_big_upload_retries_one_part_and_fails_on_short_join(fake):
+    sid = fake.add(ours())
+    fake.fail["WriteFile"] = [None, http_err(503, "unavailable", "blip")]
+    fake.run_answer = lambda cmd: (0, "7", "") if cmd.startswith("cat -- ") else (0, "", "")
+    data = b"a" * (3 << 20)
+    with pytest.raises(ProviderError, match="joined 7 of"):
+        prov(upload_part_mib=1).write_file(sid, "/tmp/y", data)
+    assert sum(1 for m, _ in fake.calls if m == "WriteFile") == 4  # 3 parts + 1 retry

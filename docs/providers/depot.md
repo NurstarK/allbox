@@ -13,7 +13,7 @@ directly: unary calls are a JSON POST, `RunCommand` and `ReadFile` are server st
 |---|---|
 | create | `CreateSandbox` with `resources` (vCPU raised to fit 4 GiB per vCPU, min 2), `timeoutMinutes` from `life_s`, `architecture`, `disableTailnet`, `disableDepotCache`; waits until running, then makes `/work` |
 | exec | `RunCommand` of `/usr/bin/timeout -k 10 S /bin/bash -lc CMD` (login shell); output streamed; past `timeout_s` = exit 124. Env values go through `WriteFile` into a file in a fresh 0700 dir, which the command sources and removes first: no value is ever in the `RunCommand` args |
-| put / get | one tar.gz through `WriteFile` (1 MiB chunks) / `ReadFile` under `/tmp`, unpacked by a shell; `get` with `file: true` reads one file with no tar; a missing path fails with kind `bad_request` |
+| put / get | one tar.gz through `WriteFile` (1 MiB chunks; past 32 MiB in parallel parts joined in the box) / `ReadFile` under `/tmp`, unpacked by a shell; `get` with `file: true` reads one file with no tar; a missing path fails with kind `bad_request` |
 | list | `ListSandboxes` (live states), labels read back from the box name, then checked with `GetSandbox` (the list lags a kill) |
 | destroy | `KillSandbox`, then waits until `GetSandbox` reports it ended; already gone = success |
 | extend | `SetSandboxTimeout` (counts from now; Depot caps it at 24 h after start) |
@@ -80,6 +80,8 @@ fresh VM (a Depot snapshot keeps only the home dir and `/workspace`) and is lock
 | `tailnet` | `false` | join the org's tailnet |
 | `ready_wait_s` | `180` | how long create waits for the box to run |
 | `create_find_s` | `60` | after a lost create answer, how long to look for the box by name before sending again |
+| `upload_part_mib` | `32` | an upload past this goes as parts of this size, each its own retried `WriteFile`, joined in the box |
+| `upload_streams` | `12` | parts sent at once (live 2026-12-14, 400 MiB: 1 stream 0.4 MiB/s, 8 streams 1.8, 16 streams 2.2) |
 | `lockdown` | `false` | enforce `none` / `package` / `open` in the box (see Lockdown); runner loses root, Docker goes |
 | `package_hosts` | the default list | the `package` allow list (`*.name` = the name and all under it) |
 

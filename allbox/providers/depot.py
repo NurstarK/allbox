@@ -37,6 +37,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 
 from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, classify, need_mode
 from . import _boxio as io
@@ -49,6 +50,8 @@ LIVE = ["SANDBOX_STATUS_CREATED", "SANDBOX_STATUS_ASSIGNED", "SANDBOX_STATUS_STA
 TERMINAL = {"SANDBOX_STATUS_FINISHED", "SANDBOX_STATUS_CANCELLED", "SANDBOX_STATUS_FAILED"}
 MIN_CPU, MAX_CPU, GIB_PER_CPU, MAX_MIN = 2, 64, 4, 24 * 60
 CHUNK = 1 << 20  # raw bytes per WriteFile message
+PART_MIB = 32  # MiB per WriteFile call past which an upload is split (options.upload_part_mib)
+UPLOAD_STREAMS = 12  # parts sent at once (options.upload_streams): one Depot stream moves well under 1 MiB/s
 RETRY = {"unavailable", "deadline_exceeded", "aborted", "internal", "network"}
 SEP = "--"
 LABELS_ENV = "ALLBOX_LABELS"
@@ -300,6 +303,42 @@ class DepotProvider(Provider):
         return code, col.text("stdout"), err
 
     def write_file(self, sid: str, path: str, data: bytes) -> None:
+        """Upload data to path. Past PART bytes it goes as PART-sized WriteFile calls (each retried on its own) that
+        the box joins: Depot drops one long stream (a repo of a few hundred MB never finished in one call)."""
+        part = int(self.config.get("upload_part_mib") or PART_MIB) << 20
+        if len(data) <= part:
+            self._write_one(sid, path, data)
+            return
+        q = shlex.quote(path)
+        try:
+            jobs = [(data[i : i + part], f"{path}.allbox-part{n:06d}") for n, i in enumerate(range(0, len(data), part))]
+
+            def send(job):
+                piece, dest = job
+                io.retry(lambda: self._write_one(sid, dest, piece), waits=(2, 6, 15), sleep=self.sleep)
+
+            width = max(1, int(self.config.get("upload_streams") or UPLOAD_STREAMS))
+            with ThreadPoolExecutor(max_workers=min(width, len(jobs))) as pool:
+                for f in [pool.submit(send, j) for j in jobs]:
+                    f.result()  # the first failure raises; the rest still finish before the pool closes
+            join = f"cat -- {q}.allbox-part* > {q} && rm -f -- {q}.allbox-part* && stat -c %s -- {q}"
+            code, out, err = self.run(sid, join, 600)
+        except BaseException:
+            self._rm_parts(sid, q)
+            raise
+        if code or out.strip() != str(len(data)):
+            self._rm_parts(sid, q)
+            raise ProviderError(
+                f"depot upload {path}: joined {out.strip() or '?'} of {len(data)} bytes: {err[-200:]}", "transfer"
+            )
+
+    def _rm_parts(self, sid: str, quoted: str) -> None:
+        try:
+            self.run(sid, f"rm -f -- {quoted}.allbox-part*", 60)
+        except Exception:  # noqa: BLE001 - cleanup only
+            pass
+
+    def _write_one(self, sid: str, path: str, data: bytes) -> None:
         msgs = [{"init": {"sandbox": {"id": sid}, "path": path, "createDirectories": True}}]
         msgs += [{"data": base64.b64encode(data[i : i + CHUNK]).decode()} for i in range(0, len(data), CHUNK)]
         written = None
