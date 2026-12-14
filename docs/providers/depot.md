@@ -33,9 +33,36 @@ live and `ls` / `reap` delete the box later.
 
 ## Network
 
-Depot has open outbound internet and no egress control in the API, so only `open` is declared; a create asking
-`none` or `package` fails with kind `unsupported`. Boxes are kept off the org's tailnet (`options.tailnet = true`
-to join) and inbound is never opened.
+Depot has open outbound internet and no egress control in the API, so by default only `open` is declared; a
+create asking `none` or `package` fails with kind `unsupported`. Boxes are kept off the org's tailnet
+(`options.tailnet = true` to join) and inbound is never opened.
+
+### Lockdown (`options.lockdown = true`)
+
+With lockdown the box enforces the mode itself, and allbox declares `none`, `package` and `open`, `set_network`
+and the `network` op (and no Docker). Every box is locked at create, before any caller code runs in it
+(`allbox/providers/_lockdown.py`):
+
+1. A root setup through `runner`'s sudo installs nftables and python3 if missing, then takes root away from
+   `runner`: its sudoers grants and its `sudo`/`admin`/`wheel`/`docker`/`lxd` groups go, and dockerd and
+   containerd are stopped and masked. All that stays in sudo is `/usr/local/sbin/allbox-net`, which changes the
+   mode only on a request signed with the box's own key (HMAC-SHA256 over box id, mode, a counter that must grow,
+   and the host list). The key is root-only in the box and 0600 in `STATE/providers/depot/lockdown/`, and goes
+   with `destroy`. It is written with `WriteFile`, never in a `RunCommand` argument.
+2. nftables (`table inet allbox`) holds the mode: output policy drop for `none` and `package`; root (the box's
+   system services, the Depot agent) keeps its egress; no other user reaches the local DNS stub; nothing is
+   forwarded. `none` = loopback only. `package` = only the proxy's user may go out (tcp 80/443 and its own DNS
+   lookups to the upstream servers, so systemd-resolved never gets egress): a CONNECT proxy on 127.0.0.1:3128
+   lets through port 443 of the allowed names only (the package list plus the request's `hosts`), and
+   `/etc/profile.d` puts it in the login shell's `http(s)_proxy`. `open` = no table.
+3. A probe then runs as `runner` and the create (or `network` op) succeeds only when it holds: sudo refused, no
+   privileged group, no writable Docker socket, a direct connection out refused, DNS refused, an allowed name
+   reachable through the proxy and another name refused (`package`). Any failure kills a new box.
+
+Limits: it is the guest's own firewall, so a kernel or VM escape from `runner` to root gets past it; root
+processes keep egress; `package` covers HTTPS (CONNECT) only, no plain HTTP or git over SSH; nothing in a locked
+box gets root, so tools that `sudo apt-get` fall back to user-space installs. A box made `from` a snapshot is a
+fresh VM (a Depot snapshot keeps only the home dir and `/workspace`) and is locked again at create.
 
 ## Options
 
@@ -49,6 +76,8 @@ to join) and inbound is never opened.
 | `tailnet` | `false` | join the org's tailnet |
 | `ready_wait_s` | `180` | how long create waits for the box to run |
 | `create_find_s` | `60` | after a lost create answer, how long to look for the box by name before sending again |
+| `lockdown` | `false` | enforce `none` / `package` / `open` in the box (see Lockdown); runner loses root, Docker goes |
+| `package_hosts` | the default list | the `package` allow list (`*.name` = the name and all under it) |
 
 ## Gotchas
 

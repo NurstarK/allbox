@@ -40,7 +40,7 @@ from collections.abc import Iterator
 
 from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, classify, need_mode
 from . import _boxio as io
-from . import _safe
+from . import _lockdown, _safe
 
 API_URL = "https://api.depot.dev"
 SVC = "/depot.sandbox.v1.SandboxService/"
@@ -149,7 +149,7 @@ class DepotProvider(Provider):
     clock = staticmethod(time.monotonic)
 
     def capabilities(self) -> Capabilities:
-        return self.CAPS
+        return _lockdown.caps(self.CAPS) if _lockdown.enabled(self.config) else self.CAPS
 
     def call(self, op: str, req: dict, on_output: OutputFn | None = None) -> dict:
         try:
@@ -321,7 +321,9 @@ class DepotProvider(Provider):
     # ------------------------------------------------------------ ops
 
     def op_create(self, req: dict) -> dict:
-        need_mode(self.CAPS, req.get("network") or "open")
+        mode = req.get("network") or "open"
+        need_mode(self.capabilities(), mode)
+        harg = _lockdown.hosts_arg(_lockdown.package_hosts(self.config, req)) if mode == "package" else "-"
         labels = io.labels_of(req)
         name = box_name(str(req.get("name") or ""), labels, self.config)
         from ..guard import MARK_LABEL, OWNER_LABEL, REF_LABEL
@@ -370,6 +372,8 @@ class DepotProvider(Provider):
             code, _, err = self.run(sid, io.MKWORK, 60)
             if code:
                 raise ProviderError("mkdir /work failed: " + err[-300:], "other")
+            if _lockdown.enabled(self.config):
+                self._lock(sid, mode, harg)
         except BaseException as e:  # never leave a half made box billing
             _safe.cleanup_or_raise(e, sid, lambda: self.kill(sid, 0))
             raise
@@ -512,9 +516,52 @@ class DepotProvider(Provider):
             self.get_box(sid)
         except ProviderError as e:
             if e.kind == "gone":
+                _lockdown.forget(self.name, sid)
                 return {}
             raise
         self.kill(sid)
+        _lockdown.forget(self.name, sid)
+        return {}
+
+    # ------------------------------------------------------------ lockdown (options.lockdown)
+
+    def _lock(self, sid: str, mode: str, harg: str) -> None:
+        """Lock a fresh box (before any caller code runs): root setup through runner's sudo, which it removes,
+        then the probe as runner. Any failure raises, and create kills the box."""
+        key = _lockdown.new_key()
+        _lockdown.save(self.name, sid, key, 0)
+        bundle = "/tmp/.allbox-lockdown-" + os.urandom(8).hex()
+        for fname, data in _lockdown.setup_files(sid, key).items():
+            self.write_file(sid, f"{bundle}/{fname}", data)
+        code, _, err = self.run(sid, _lockdown.setup_cmd(bundle, mode, harg), 600)
+        if code:
+            raise ProviderError(f"lockdown setup failed (exit {code}): " + err[-400:], "other")
+        self._probe(sid, mode)
+
+    def _probe(self, sid: str, mode: str) -> None:
+        code, out, err = self.run(sid, _lockdown.probe_cmd(mode), 120)
+        if code:
+            raise ProviderError(f"lockdown probe failed (exit {code}): " + err[-300:], "other")
+        _lockdown.check_probe(mode, out)
+
+    def op_network(self, req: dict) -> dict:
+        """Set a locked box's mode through its signed helper, then probe it as runner: {} only once it holds."""
+        if not _lockdown.enabled(self.config):
+            raise ProviderError("depot: network op needs options.lockdown", "unsupported")
+        mode = req.get("network") or "open"
+        need_mode(self.capabilities(), mode)
+        sid = str(req["id"])
+        self.get_box(sid)
+        st = _lockdown.load(self.name, sid)
+        if not st:
+            raise ProviderError(f"box {sid} has no lockdown key here (not made locked by this host)", "unsupported")
+        harg = _lockdown.hosts_arg(_lockdown.package_hosts(self.config, req)) if mode == "package" else "-"
+        ctr = int(st.get("ctr") or 0) + 1
+        _lockdown.save(self.name, sid, st["key"], ctr)  # spent before use: a lost answer never reuses a counter
+        code, _, err = self.run(sid, _lockdown.set_cmd(sid, st["key"], mode, ctr, harg), 120)
+        if code:
+            raise ProviderError(f"box {sid} did not take network {mode!r}: " + err[-300:], "other")
+        self._probe(sid, mode)
         return {}
 
     def op_list(self, req: dict) -> dict:
