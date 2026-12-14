@@ -55,13 +55,17 @@ and the `network` op (and no Docker). Every box is locked at create, before any 
    lookups to the upstream servers, so systemd-resolved never gets egress): a CONNECT proxy on 127.0.0.1:3128
    lets through port 443 of the allowed names only (the package list plus the request's `hosts`), and
    `/etc/profile.d` puts it in the login shell's `http(s)_proxy`. `open` = no table.
+   Depot boxes have no systemd: Depot's own init starts dockerd as root and starts every command with `runner`'s
+   groups fixed (`runner`, `adm`, `docker`, `systemd-journal`), so the `docker` group stays on every process.
+   Setup kills dockerd and containerd and removes the socket; the group then grants nothing.
 3. A probe then runs as `runner` and the create (or `network` op) succeeds only when it holds: sudo refused, no
-   privileged group, no writable Docker socket, a direct connection out refused, DNS refused, an allowed name
+   privileged group (`docker` aside, see above), no Docker daemon and no writable Docker socket, a direct connection out refused, DNS refused, an allowed name
    reachable through the proxy and another name refused (`package`). Any failure kills a new box.
 
 Limits: it is the guest's own firewall, so a kernel or VM escape from `runner` to root gets past it; root
 processes keep egress; `package` covers HTTPS (CONNECT) only, no plain HTTP or git over SSH; nothing in a locked
-box gets root, so tools that `sudo apt-get` fall back to user-space installs. A box made `from` a snapshot is a
+box gets root, so tools that `sudo apt-get` fall back to user-space installs. Live-checked 2026-12-14 on
+Ubuntu 24.04.5 (x64): create locks in about 20 s, a mode change takes a few seconds. A box made `from` a snapshot is a
 fresh VM (a Depot snapshot keeps only the home dir and `/workspace`) and is locked again at create.
 
 ## Options

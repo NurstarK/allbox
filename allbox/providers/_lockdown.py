@@ -140,9 +140,14 @@ def check_probe(mode: str, out: str) -> None:
         got = json.loads(line[len(PROBE_TAG) :])
     except ValueError:
         raise ProviderError("lockdown probe answer is not JSON", "other") from None
+    info = {k: v for k, v in got.items() if k.startswith("_")}
+    got = {k: v for k, v in got.items() if not k.startswith("_")}
     bad = sorted(k for k, ok in got.items() if ok is not True)
     if bad or not got:
-        raise ProviderError(f"lockdown for network {mode!r} did not hold: {', '.join(bad) or 'no checks'}", "other")
+        more = f" ({json.dumps(info, sort_keys=True)})" if info and bad else ""
+        raise ProviderError(
+            f"lockdown for network {mode!r} did not hold: {', '.join(bad) or 'no checks'}{more}", "other"
+        )
 
 
 # ------------------------------------------------------------------ in the box
@@ -172,7 +177,13 @@ id allbox-proxy >/dev/null 2>&1 || useradd --system --no-create-home --shell /us
 for u in docker.socket docker.service containerd.service; do
   systemctl stop "$u" >/dev/null 2>&1 || true; systemctl mask "$u" >/dev/null 2>&1 || true
 done
-rm -f /var/run/docker.sock /run/docker.sock
+# Depot has no systemd: its init starts dockerd as root. Kill it (and containerd) and wait until both are gone.
+[ -s /var/run/docker.pid ] && kill "$(cat /var/run/docker.pid)" 2>/dev/null || true
+pkill -x dockerd 2>/dev/null || true; pkill -x containerd 2>/dev/null || true
+for _ in $(seq 1 20); do pgrep -x 'dockerd|containerd' >/dev/null || break; sleep 0.5; done
+pkill -KILL -x dockerd 2>/dev/null || true; pkill -KILL -x containerd 2>/dev/null || true
+sleep 0.5; pgrep -x 'dockerd|containerd' >/dev/null && { echo "setup: dockerd still running" >&2; exit 3; }
+rm -f /var/run/docker.sock /run/docker.sock /var/run/docker.pid
 # runner (and any other non-root login) keeps no root path: groups, then every sudoers grant but the helper.
 U=${SUDO_USER:-runner}
 for g in sudo admin wheel docker lxd; do gpasswd -d "$U" "$g" >/dev/null 2>&1 || true; done
@@ -254,7 +265,7 @@ def ruleset(mode):
     if mode == "package":
         lines.append("  meta skuid %d tcp dport { 80, 443 } accept" % proxy)
         lines.append("  meta skuid %d udp dport 53 accept" % proxy)  # its own lookups: resolved gets no egress
-    lines += [" }", " chain fwd {", "  type filter hook forward priority 0; policy drop;", " }", "}"]
+    lines += [" }", " chain forward_in {", "  type filter hook forward priority 0; policy drop;", " }", "}"]
     return "\n".join(lines) + "\n"
 
 
@@ -299,7 +310,10 @@ def apply(mode, hosts):
     r = subprocess.run(["nft", "-f", "-"], input=ruleset(mode), text=True, capture_output=True)
     if r.returncode:
         die("nft: " + r.stderr.strip()[-300:])
-    subprocess.run(["conntrack", "-F"], capture_output=True)  # drop flows opened under the old mode (if present)
+    try:  # drop flows opened under the old mode (conntrack is not always installed)
+        subprocess.run(["conntrack", "-F"], capture_output=True)
+    except OSError:
+        pass
     if mode == "package":
         start_proxy(hosts)
     with open(D + "/mode", "w") as f:
@@ -470,8 +484,19 @@ mode, port, good, bad = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 r = {}
 r["not_root"] = os.geteuid() != 0
 r["sudo_refused"] = subprocess.run(["sudo", "-n", "/bin/true"], capture_output=True).returncode != 0
-names = {grp.getgrgid(g).gr_name for g in os.getgroups() if g != os.getegid()} | {grp.getgrgid(os.getegid()).gr_name}
-r["no_priv_group"] = not names & {"sudo", "admin", "wheel", "docker", "lxd", "root"}
+def gname(g):
+    try:
+        return grp.getgrgid(g).gr_name
+    except KeyError:
+        return str(g)
+
+
+names = {gname(g) for g in set(os.getgroups()) | {os.getegid()}}
+# docker may linger: the provider's agent was started with the old groups and commands inherit them; it gives
+# nothing without a daemon, so the daemon and socket are what is checked
+r["no_priv_group"] = not names & {"sudo", "admin", "wheel", "lxd", "root"}
+r["docker_daemon_off"] = subprocess.run(["pgrep", "-x", "dockerd|containerd"], capture_output=True).returncode != 0
+r["_groups"] = sorted(names)
 r["no_docker_socket"] = not any(os.access(p, os.W_OK) for p in ("/var/run/docker.sock", "/run/docker.sock"))
 
 

@@ -31,7 +31,13 @@ def state(tmp_path, monkeypatch):
 
 
 def probe_ok(mode):
-    checks = {"not_root": True, "sudo_refused": True, "no_priv_group": True, "no_docker_socket": True}
+    checks = {
+        "not_root": True,
+        "sudo_refused": True,
+        "no_priv_group": True,
+        "no_docker_socket": True,
+        "docker_daemon_off": True,
+    }
     if mode in ("none", "package"):
         checks |= {"direct_ip_refused": True, "dns_refused": True}
     if mode == "package":
