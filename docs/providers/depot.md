@@ -41,14 +41,22 @@ create asking `none` or `package` fails with kind `unsupported`. Boxes are kept 
 
 With lockdown the box enforces the mode itself, and allbox declares `none`, `package` and `open`, `set_network`
 and the `network` op (and no Docker). Every box is locked at create, before any caller code runs in it
-(`allbox/providers/_lockdown.py`):
+(`allbox/providers/_lockdown.py`). Every lockdown command (setup, mode change, probe) is a plain argv run as
+`/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/...`: no shell, no login files, nothing from `runner`'s
+env or home, so a planted `~/.bash_profile` (a snapshot brings the home dir back) or a `sudo`/`python3` shim on
+`PATH` never runs. Setup is the first command in a new box (it also makes `/work`).
 
 1. A root setup through `runner`'s sudo installs nftables and python3 if missing, then takes root away from
    `runner`: its sudoers grants and its `sudo`/`admin`/`wheel`/`docker`/`lxd` groups go, and dockerd and
    containerd are stopped and masked. All that stays in sudo is `/usr/local/sbin/allbox-net`, which changes the
    mode only on a request signed with the box's own key (HMAC-SHA256 over box id, mode, a counter that must grow,
    and the host list). The key is root-only in the box and 0600 in `STATE/providers/depot/lockdown/`, and goes
-   with `destroy`. It is written with `WriteFile`, never in a `RunCommand` argument.
+   with `destroy`. It is written with `WriteFile`, never in a `RunCommand` argument. After every init or change the
+   helper checks as root (the nft table drops, or is gone for `open`; in `package` only the proxy's user listens
+   on :3128; `runner` has no privileged group and no sudoers entry but the helper; no Docker daemon) and prints an
+   ack signed with the box key over box id, mode, counter, those checks and the sha256 of the live nft table. The
+   host checks it with its copy of the key and refuses a missing, forged, stale or failed ack: a shim that skips
+   the change cannot answer for it.
 2. nftables (`table inet allbox`) holds the mode: output policy drop for `none` and `package`; root (the box's
    system services, the Depot agent) keeps its egress; no other user reaches the local DNS stub; nothing is
    forwarded. `none` = loopback only. `package` = only the proxy's user may go out (tcp 80/443 and its own DNS
@@ -57,8 +65,10 @@ and the `network` op (and no Docker). Every box is locked at create, before any 
    `/etc/profile.d` puts it in the login shell's `http(s)_proxy`. `open` = no table.
    Depot boxes have no systemd: Depot's own init starts dockerd as root and starts every command with `runner`'s
    groups fixed (`runner`, `adm`, `docker`, `systemd-journal`), so the `docker` group stays on every process.
+   `docker` is also `runner`'s primary group in `/etc/passwd`, so setup moves it to its own `runner` group.
    Setup kills dockerd and containerd and removes the socket; the group then grants nothing.
-3. A probe then runs as `runner` and the create (or `network` op) succeeds only when it holds: sudo refused, no
+3. A probe then runs as `runner` and the create (or `network` op) succeeds only when it returns exactly the
+   checks for that mode, all passing: sudo refused, no
    privileged group (`docker` aside, see above), no Docker daemon and no writable Docker socket, a direct connection out refused, DNS refused, an allowed name
    reachable through the proxy and another name refused (`package`). Any failure kills a new box.
 

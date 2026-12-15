@@ -275,12 +275,17 @@ class DepotProvider(Provider):
 
     def run(self, sid: str, cmd: str, timeout_s: float, on_output: OutputFn | None = None) -> tuple[int, str, str]:
         """One RunCommand stream: (exit, stdout, stderr). Past timeout_s the box's `timeout` gives 124."""
+        return self._command(
+            sid, ["/bin/bash", "-lc", (" " + cmd) if cmd.startswith("-") else cmd], timeout_s, on_output
+        )
+
+    def run_argv(self, sid: str, argv: list[str], timeout_s: float) -> tuple[int, str, str]:
+        """RunCommand of a plain argv (no shell, no login files): what lockdown runs, so runner's home runs nothing."""
+        return self._command(sid, argv, timeout_s, None)
+
+    def _command(self, sid: str, argv: list[str], timeout_s: float, on_output: OutputFn | None) -> tuple[int, str, str]:
         secs = max(1, int(math.ceil(timeout_s))) if timeout_s else MAX_MIN * 60
-        msg = {
-            "sandbox": {"id": sid},
-            "cmd": "/usr/bin/timeout",
-            "args": ["-k", "10", str(secs), "/bin/bash", "-lc", (" " + cmd) if cmd.startswith("-") else cmd],
-        }
+        msg = {"sandbox": {"id": sid}, "cmd": "/usr/bin/timeout", "args": ["-k", "10", str(secs), *argv]}
         col = io.Collector(on_output)
         code = None
         for ev in self.stream("RunCommand", [msg], secs + 120):
@@ -363,6 +368,7 @@ class DepotProvider(Provider):
         mode = req.get("network") or "open"
         need_mode(self.capabilities(), mode)
         harg = _lockdown.hosts_arg(_lockdown.package_hosts(self.config, req)) if mode == "package" else "-"
+        locked = _lockdown.enabled(self.config)
         labels = io.labels_of(req)
         name = box_name(str(req.get("name") or ""), labels, self.config)
         from ..guard import MARK_LABEL, OWNER_LABEL, REF_LABEL
@@ -408,11 +414,12 @@ class DepotProvider(Provider):
                     raise ProviderError(f"box {sid} not running in time ({_status(sb)})", "outage")
                 self.sleep(1)
                 sb = self.unary("GetSandbox", {"id": sid}, 60, 3).get("sandbox") or sb
-            code, _, err = self.run(sid, io.MKWORK, 60)
-            if code:
-                raise ProviderError("mkdir /work failed: " + err[-300:], "other")
-            if _lockdown.enabled(self.config):
+            if locked:  # first thing in the box, before any shell runs; setup makes /work
                 self._lock(sid, mode, harg)
+            else:
+                code, _, err = self.run(sid, io.MKWORK, 60)
+                if code:
+                    raise ProviderError("mkdir /work failed: " + err[-300:], "other")
         except BaseException as e:  # never leave a half made box billing
             _safe.cleanup_or_raise(e, sid, lambda: self.kill(sid, 0))
             raise
@@ -566,19 +573,21 @@ class DepotProvider(Provider):
 
     def _lock(self, sid: str, mode: str, harg: str) -> None:
         """Lock a fresh box (before any caller code runs): root setup through runner's sudo, which it removes,
-        then the probe as runner. Any failure raises, and create kills the box."""
+        checked by the helper's signed ack, then the probe as runner. All of it is plain argv (no shell, no login
+        files). Any failure raises, and create kills the box."""
         key = _lockdown.new_key()
         _lockdown.save(self.name, sid, key, 0)
         bundle = "/tmp/.allbox-lockdown-" + os.urandom(8).hex()
         for fname, data in _lockdown.setup_files(sid, key).items():
             self.write_file(sid, f"{bundle}/{fname}", data)
-        code, _, err = self.run(sid, _lockdown.setup_cmd(bundle, mode, harg), 600)
+        code, out, err = self.run_argv(sid, _lockdown.setup_argv(bundle, mode, harg), 600)
         if code:
             raise ProviderError(f"lockdown setup failed (exit {code}): " + err[-400:], "other")
+        _lockdown.check_ack(key, sid, mode, 0, out)
         self._probe(sid, mode)
 
     def _probe(self, sid: str, mode: str) -> None:
-        code, out, err = self.run(sid, _lockdown.probe_cmd(mode), 120)
+        code, out, err = self.run_argv(sid, _lockdown.probe_argv(mode), 120)
         if code:
             raise ProviderError(f"lockdown probe failed (exit {code}): " + err[-300:], "other")
         _lockdown.check_probe(mode, out)
@@ -597,9 +606,10 @@ class DepotProvider(Provider):
         harg = _lockdown.hosts_arg(_lockdown.package_hosts(self.config, req)) if mode == "package" else "-"
         ctr = int(st.get("ctr") or 0) + 1
         _lockdown.save(self.name, sid, st["key"], ctr)  # spent before use: a lost answer never reuses a counter
-        code, _, err = self.run(sid, _lockdown.set_cmd(sid, st["key"], mode, ctr, harg), 120)
+        code, out, err = self.run_argv(sid, _lockdown.set_argv(sid, st["key"], mode, ctr, harg), 120)
         if code:
             raise ProviderError(f"box {sid} did not take network {mode!r}: " + err[-300:], "other")
+        _lockdown.check_ack(st["key"], sid, mode, ctr, out)
         self._probe(sid, mode)
         return {}
 

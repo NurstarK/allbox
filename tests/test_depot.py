@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io as stdio
 import json
+import shlex
 import struct
 import tarfile
 import urllib.error
@@ -118,8 +119,9 @@ class Fake:
         return json.dumps({"snapshot": {"snapshotId": "snap-1", "sourceSandboxId": b["sandbox"]["id"]}}).encode()
 
     def h_RunCommand(self, msgs):
-        args = msgs[0]["args"]
-        code, out, err = (self.run_answer or (lambda c: (0, "", "")))(args[-1])
+        argv = msgs[0]["args"][3:]  # past `-k 10 SECS` of /usr/bin/timeout
+        cmd = argv[-1] if argv[:2] == ["/bin/bash", "-lc"] else shlex.join(argv)
+        code, out, err = (self.run_answer or (lambda c: (0, "", "")))(cmd)
         evs = []
         if out:
             evs.append({"stdout": {"data": base64.b64encode(out.encode()).decode()}})

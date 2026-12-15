@@ -11,6 +11,11 @@ Opt-in (options.lockdown = true). Every box is locked at create, before any call
   as the provider's agent) keeps its egress, uid != root never reaches the local DNS stub, and nothing is forwarded.
   none: loopback only. package: only the local proxy's user may reach out (tcp 80/443, DNS), and the proxy
   (127.0.0.1:3128, CONNECT to :443 of the allowed names only) is put in the login shell's env. open: accept.
+- Every lockdown command runs as a plain argv (no shell, no login files, env cleared, absolute paths), so nothing
+  in runner's home (a snapshot brings it back) runs first or shims sudo/python3. The helper answers each init/set
+  with an ack signed with the box key (box id, mode, counter, sha256 of the live nft table, the checks it made as
+  root: table state, the proxy user owning :3128, runner's groups, no Docker daemon); the host checks it with its
+  own copy of the key, so a shim that skips the change cannot answer for it.
 - The host then runs a probe AS runner and accepts the box only when it holds: sudo refused, no privileged group,
   no writable Docker socket, a direct connection out refused (none, package), DNS refused (none, package), an
   allowed name reachable through the proxy and any other name refused (package).
@@ -27,7 +32,6 @@ import hmac
 import json
 import os
 import secrets
-import shlex
 from pathlib import Path
 
 from .. import config as cfg
@@ -35,6 +39,9 @@ from ..contract import Capabilities, ProviderError, package_hosts  # noqa: F401 
 
 HELPER = "/usr/local/sbin/allbox-net"
 PROBE_TAG = "ALLBOX_PROBE "
+ACK_TAG = "ALLBOX_ACK "
+# Lockdown commands run as `env -i PATH=SAFE_PATH argv...`: no shell, no login files, nothing from runner's env.
+SAFE_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 PROXY_PORT = 3128
 # A name in the default package list the probe reaches through the proxy, and one it must not reach.
 PROBE_ALLOWED = "pypi.org"
@@ -95,7 +102,8 @@ def forget(provider: str, sid: str) -> None:
 
 
 def hosts_arg(hosts: list[str]) -> str:
-    return base64.urlsafe_b64encode(json.dumps(sorted(set(hosts))).encode()).decode() or "-"
+    norm = {str(h).strip().lower().rstrip(".") for h in hosts}
+    return base64.urlsafe_b64encode(json.dumps(sorted(h for h in norm if h)).encode()).decode() or "-"
 
 
 def sign(key: str, sid: str, mode: str, ctr: int, harg: str) -> str:
@@ -118,17 +126,66 @@ def setup_files(sid: str, key: str) -> dict[str, bytes]:
     }
 
 
-def setup_cmd(bundle: str, mode: str, harg: str) -> str:
-    return f"sudo -n /bin/bash {shlex.quote(bundle + '/setup.sh')} {shlex.quote(bundle)} {mode} {harg}"
+def _argv(*a: str) -> list[str]:
+    return ["/usr/bin/env", "-i", "PATH=" + SAFE_PATH, *a]
 
 
-def set_cmd(sid: str, key: str, mode: str, ctr: int, harg: str) -> str:
+def setup_argv(bundle: str, mode: str, harg: str) -> list[str]:
+    return _argv("/usr/bin/sudo", "-n", "/bin/bash", "--noprofile", "--norc", bundle + "/setup.sh", bundle, mode, harg)
+
+
+def set_argv(sid: str, key: str, mode: str, ctr: int, harg: str) -> list[str]:
     sig = sign(key, sid, mode, ctr, harg)
-    return f"sudo -n {HELPER} set {mode} {ctr} {harg} {sig}"
+    return _argv("/usr/bin/sudo", "-n", HELPER, "set", mode, str(ctr), harg, sig)
 
 
-def probe_cmd(mode: str) -> str:
-    return "python3 -I -c " + shlex.quote(PROBE_PY) + f" {mode} {PROXY_PORT} {PROBE_ALLOWED} {PROBE_DENIED}"
+def probe_argv(mode: str) -> list[str]:
+    return _argv("/usr/bin/python3", "-I", "-c", PROBE_PY, mode, str(PROXY_PORT), PROBE_ALLOWED, PROBE_DENIED)
+
+
+def ack_body(fields: dict) -> bytes:
+    return json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+
+
+def check_ack(key: str, sid: str, mode: str, ctr: int, out: str) -> dict:
+    """Raise unless the helper's signed ack is for this box, mode and counter and every root-side check held."""
+    line = next((ln for ln in reversed(out.splitlines()) if ln.startswith(ACK_TAG)), "")
+    if not line:
+        raise ProviderError(f"lockdown helper gave no signed ack for network {mode!r}", "other")
+    try:
+        got = json.loads(line[len(ACK_TAG) :])
+        sig = got.pop("sig")
+    except (ValueError, KeyError, AttributeError):
+        raise ProviderError("lockdown ack is not a signed JSON object", "other") from None
+    want = hmac.new(bytes.fromhex(key), ack_body(got), hashlib.sha256).hexdigest()
+    if not isinstance(sig, str) or not hmac.compare_digest(want, sig):
+        raise ProviderError("lockdown ack signature is wrong: the box's helper did not answer", "other")
+    if (got.get("box"), got.get("mode"), got.get("ctr")) != (sid, mode, ctr):
+        raise ProviderError(
+            f"lockdown ack is for {got.get('box')}/{got.get('mode')}/{got.get('ctr')}, not {sid}/{mode}/{ctr}", "other"
+        )
+    checks = got.get("checks")
+    if not isinstance(checks, dict) or set(checks) != ACK_CHECKS[mode]:
+        raise ProviderError(f"lockdown ack for network {mode!r} has the wrong checks", "other")
+    bad = sorted(k for k, ok in checks.items() if ok is not True)
+    if bad:
+        raise ProviderError(f"lockdown for network {mode!r} did not hold in the box: {', '.join(bad)}", "other")
+    return got
+
+
+_BASE_ACK = {"runner_no_priv_group", "docker_daemon_off", "sudoers_only_helper"}
+ACK_CHECKS = {
+    "none": _BASE_ACK | {"table_drops"},
+    "package": _BASE_ACK | {"table_drops", "proxy_owns_port"},
+    "open": _BASE_ACK | {"table_absent"},
+}
+
+_BASE_PROBE = {"not_root", "sudo_refused", "no_priv_group", "no_docker_socket", "docker_daemon_off"}
+PROBE_CHECKS = {
+    "none": _BASE_PROBE | {"direct_ip_refused", "dns_refused"},
+    "package": _BASE_PROBE | {"direct_ip_refused", "dns_refused", "proxy_allows_listed", "proxy_refuses_other"},
+    "open": _BASE_PROBE | {"open_reaches_out"},
+}
 
 
 def check_probe(mode: str, out: str) -> None:
@@ -142,7 +199,9 @@ def check_probe(mode: str, out: str) -> None:
         raise ProviderError("lockdown probe answer is not JSON", "other") from None
     info = {k: v for k, v in got.items() if k.startswith("_")}
     got = {k: v for k, v in got.items() if not k.startswith("_")}
-    bad = sorted(k for k, ok in got.items() if ok is not True)
+    want = PROBE_CHECKS.get(mode, set())
+    bad = sorted(k for k, ok in got.items() if ok is not True) + sorted(f"missing {k}" for k in want - set(got))
+    bad += sorted(f"unexpected {k}" for k in set(got) - want)
     if bad or not got:
         more = f" ({json.dumps(info, sort_keys=True)})" if info and bad else ""
         raise ProviderError(
@@ -186,7 +245,12 @@ sleep 0.5; pgrep -x 'dockerd|containerd' >/dev/null && { echo "setup: dockerd st
 rm -f /var/run/docker.sock /run/docker.sock /var/run/docker.pid
 # runner (and any other non-root login) keeps no root path: groups, then every sudoers grant but the helper.
 U=${SUDO_USER:-runner}
+printf '%s' "$U" > /etc/allbox/user; chmod 0600 /etc/allbox/user
 for g in sudo admin wheel docker lxd; do gpasswd -d "$U" "$g" >/dev/null 2>&1 || true; done
+# Depot makes docker runner's primary group (gpasswd cannot drop that): give runner its own group as primary
+case "$(id -gn "$U")" in sudo|admin|wheel|docker|lxd|root)
+  getent group "$U" >/dev/null || groupadd "$U"; usermod -g "$U" "$U" ;;
+esac
 for f in /etc/sudoers.d/*; do
   [ -f "$f" ] || continue
   case "$(basename "$f")" in README|zz-allbox) continue ;; esac
@@ -196,7 +260,9 @@ sed -i -E 's/^(%(sudo|admin|wheel)[[:space:]].*)$/# allbox: \1/; s/^('"$U"'[[:sp
 printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/allbox-net\n' "$U" > /etc/sudoers.d/zz-allbox
 chmod 0440 /etc/sudoers.d/zz-allbox
 visudo -c >/dev/null
-# the mode, then the lock marker
+# /work for the caller, made here: runner has no sudo once this script ends
+install -d -m 0755 -o "$U" -g "$(id -gn "$U")" /work 2>/dev/null || chown "$U:$(id -gn "$U")" /work
+# the mode (the helper prints its signed ack), then the lock marker
 /usr/bin/python3 -I /usr/local/sbin/allbox-net init "$MODE" "$HARG"
 touch /etc/allbox/locked
 # processes runner already had (started with the old groups) end, so none keeps docker or sudo rights
@@ -208,7 +274,7 @@ echo "allbox lockdown: $MODE"
 # The mode helper: root-only key, signed and counted requests, nftables + proxy for the mode.
 HELPER_PY = r'''#!/usr/bin/python3 -I
 """allbox-net: set this box's network mode. init (root, once at setup) or set MODE CTR HOSTS SIG (signed)."""
-import base64, hashlib, hmac, json, os, pwd, signal, subprocess, sys, time
+import base64, grp, hashlib, hmac, json, os, pwd, signal, subprocess, sys, time
 
 D = "/etc/allbox"
 PORT = 3128
@@ -302,7 +368,70 @@ def start_proxy(hosts):
             f.write("export %s=%s\n" % (k, url))
         f.write("export no_proxy=localhost,127.0.0.1 NO_PROXY=localhost,127.0.0.1\n")
     os.chmod(ENVF, 0o644)
-    time.sleep(0.5)
+    want = uid("allbox-proxy")
+    for _ in range(20):  # until the proxy (and only it) listens on the port
+        if listeners() == {want}:
+            return
+        time.sleep(0.25)
+
+
+def listeners():
+    """uids of every socket listening on PORT (any address, v4 or v6)."""
+    out = set()
+    for f in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = open(f).read().splitlines()[1:]
+        except OSError:
+            continue
+        for ln in rows:
+            p = ln.split()
+            if len(p) > 7 and p[3] == "0A" and p[1].rsplit(":", 1)[-1].upper() == "%04X" % PORT:
+                out.add(int(p[7]))
+    return out
+
+
+def nft_table():
+    r = subprocess.run(["nft", "list", "table", "inet", "allbox"], capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def checks(mode):
+    user = read(D + "/user")
+    pw = pwd.getpwnam(user)
+    groups = {g.gr_name for g in grp.getgrall() if user in g.gr_mem}
+    try:
+        groups.add(grp.getgrgid(pw.pw_gid).gr_name)
+    except KeyError:
+        pass
+    want_sudo = "%s ALL=(root) NOPASSWD: /usr/local/sbin/allbox-net" % user
+    extra = sorted(set(os.listdir("/etc/sudoers.d")) - {"README", "zz-allbox"})
+    live = [ln.split()[0] for ln in open("/etc/sudoers").read().splitlines() if ln.strip() and not ln.lstrip().startswith(("#", "Defaults", "@"))]
+    c = {
+        "runner_no_priv_group": not groups & {"sudo", "admin", "wheel", "docker", "lxd", "root"},
+        "docker_daemon_off": subprocess.run(["pgrep", "-x", "dockerd|containerd"], capture_output=True).returncode != 0,
+        "sudoers_only_helper": not extra and read("/etc/sudoers.d/zz-allbox") == want_sudo
+        and not any(n in (user, "%sudo", "%admin", "%wheel", "ALL") for n in live),
+    }
+    table = nft_table()
+    if mode == "open":
+        c["table_absent"] = table == ""
+    else:
+        c["table_drops"] = "policy drop" in table and "hook output" in table and "hook forward" in table
+    if mode == "package":
+        c["proxy_owns_port"] = listeners() == {uid("allbox-proxy")}
+    return c, table
+
+
+def ack(mode, ctr):
+    c, table = checks(mode)
+    body = {"box": read(D + "/box.id"), "mode": mode, "ctr": ctr, "checks": c,
+            "nft": hashlib.sha256(table.encode()).hexdigest() if table else ""}
+    msg = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    body["sig"] = hmac.new(bytes.fromhex(read(D + "/net.key")), msg, hashlib.sha256).hexdigest()
+    print("ALLBOX_ACK " + json.dumps(body, sort_keys=True))
+    sys.stdout.flush()
+    if not all(v is True for v in c.values()):
+        die("mode %s did not hold: %s" % (mode, ", ".join(k for k, v in sorted(c.items()) if v is not True)), 4)
 
 
 def apply(mode, hosts):
@@ -326,7 +455,7 @@ def main(a):
     if len(a) == 3 and a[0] == "init":
         if os.path.exists(D + "/locked"):
             die("already locked")
-        mode, harg = a[1], a[2]
+        mode, harg, n = a[1], a[2], 0
     elif len(a) == 5 and a[0] == "set":
         mode, ctr, harg, sig = a[1], a[2], a[3], a[4]
         key = bytes.fromhex(read(D + "/net.key"))
@@ -338,12 +467,13 @@ def main(a):
             die("stale counter")
         with open(D + "/net.ctr", "w") as f:
             f.write(ctr)
+        n = int(ctr)
     else:
         die("usage: init MODE HOSTS | set MODE CTR HOSTS SIG")
     if mode not in ("none", "package", "open"):
         die("bad mode")
     apply(mode, hosts_of(harg))
-    print("allbox-net: " + mode)
+    ack(mode, n)
 
 
 main(sys.argv[1:])
@@ -398,26 +528,36 @@ def lookup(host):
             continue
         finally:
             s.close()
-        if len(d) < 12 or struct.unpack(">H", d[:2])[0] != tid:
-            continue
-        an = struct.unpack(">H", d[6:8])[0]
-        i = 12
-        while d[i]:
-            i += 1 + d[i]
-        i += 5
-        for _ in range(an):
-            if d[i] & 0xC0 == 0xC0:
-                i += 2
-            else:
-                while d[i]:
-                    i += 1 + d[i]
-                i += 1
-            typ, _, _, ln = struct.unpack(">HHIH", d[i : i + 10])
-            i += 10
-            if typ == 1 and ln == 4:
-                return socket.inet_ntoa(d[i : i + 4])
-            i += ln
+        try:
+            ip = parse(d, tid)
+        except (IndexError, struct.error, ValueError):
+            ip = None  # a short or garbled answer: try the next server
+        if ip:
+            return ip
     raise OSError("no A record for " + host)
+
+
+def parse(d, tid):
+    if len(d) < 12 or struct.unpack(">H", d[:2])[0] != tid:
+        return None
+    an = struct.unpack(">H", d[6:8])[0]
+    i = 12
+    while d[i]:
+        i += 1 + d[i]
+    i += 5
+    for _ in range(an):
+        if d[i] & 0xC0 == 0xC0:
+            i += 2
+        else:
+            while d[i]:
+                i += 1 + d[i]
+            i += 1
+        typ, _, _, ln = struct.unpack(">HHIH", d[i : i + 10])
+        i += 10
+        if typ == 1 and ln == 4 and len(d) >= i + 4:
+            return socket.inet_ntoa(d[i : i + 4])
+        i += ln
+    return None
 
 
 def pipe(a, b):
@@ -483,7 +623,7 @@ PROBE_PY = r"""import grp, json, os, socket, subprocess, sys, time
 mode, port, good, bad = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 r = {}
 r["not_root"] = os.geteuid() != 0
-r["sudo_refused"] = subprocess.run(["sudo", "-n", "/bin/true"], capture_output=True).returncode != 0
+r["sudo_refused"] = subprocess.run(["/usr/bin/sudo", "-n", "/bin/true"], capture_output=True).returncode != 0
 def gname(g):
     try:
         return grp.getgrgid(g).gr_name
@@ -495,7 +635,7 @@ names = {gname(g) for g in set(os.getgroups()) | {os.getegid()}}
 # docker may linger: the provider's agent was started with the old groups and commands inherit them; it gives
 # nothing without a daemon, so the daemon and socket are what is checked
 r["no_priv_group"] = not names & {"sudo", "admin", "wheel", "lxd", "root"}
-r["docker_daemon_off"] = subprocess.run(["pgrep", "-x", "dockerd|containerd"], capture_output=True).returncode != 0
+r["docker_daemon_off"] = subprocess.run(["/usr/bin/pgrep", "-x", "dockerd|containerd"], capture_output=True).returncode != 0
 r["_groups"] = sorted(names)
 r["no_docker_socket"] = not any(os.access(p, os.W_OK) for p in ("/var/run/docker.sock", "/run/docker.sock"))
 
